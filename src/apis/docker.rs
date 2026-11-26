@@ -1039,6 +1039,7 @@ pub async fn create_container(
     match docker.create_container(Some(options), config).await {
         Ok(ContainerCreateResponse { id, warnings }) => {
             let short_id = format_short_id(&id);
+            let note_id = format!("{}-{}", short_id, image_name.replace('/', "_"));
             
             // Save req_body to config file
             let config_dir = Path::new(PODMAN_CONTAINER_CONFIG_PATH);
@@ -1047,7 +1048,7 @@ pub async fn create_container(
                     eprintln!("Failed to create container config directory {}: {}", PODMAN_CONTAINER_CONFIG_PATH, e);
                 }
             }
-            let config_path = config_dir.join(format!("{}.json", &short_id));
+            let config_path = config_dir.join(format!("{}.json", &note_id));
             match serde_json::to_string_pretty(&req_body) {
                 Ok(json_str) => {
                     if let Err(e) = fs::write(&config_path, json_str) {
