@@ -193,6 +193,34 @@ async fn main() -> std::io::Result<()> {
         log::info!("Keep smb.conf global add include /etc/samba/conf.d/all-share.conf");
     }
 
+    // 移除 smb.conf 中的 [homes] 段及其所有内容
+    match ini::Ini::load_from_file(smb_conf_path) {
+        Ok(mut config) => {
+            let homes_sections: Vec<String> = config
+                .sections()
+                .flatten()
+                .filter(|section_name| section_name.eq_ignore_ascii_case("homes"))
+                .map(|section_name| section_name.to_string())
+                .collect();
+
+            let mut removed = false;
+            for section_name in homes_sections {
+                if config.delete(Some(section_name)).is_some() {
+                    removed = true;
+                }
+            }
+
+            if removed {
+                if let Err(e) = config.write_to_file(smb_conf_path) {
+                    log::warn!("Failed to write smb.conf after removing [homes] section: {}", e);
+                } else {
+                    log::info!("Removed [homes] section from smb.conf");
+                }
+            }
+        }
+        Err(e) => log::warn!("Failed to parse smb.conf for removing [homes] section: {}", e),
+    }
+
     HttpServer::new(move || {
         App::new()
             .app_data(web::Data::new(pool.clone()))
