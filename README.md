@@ -310,11 +310,14 @@ create container
       "volumes": [
         {"host_path": "/data/nginx", "container_path": "/usr/share/nginx/html", "read_only": false}
       ],
+      "network_mode": "host",
       "restart_policy": "always",
       "auto_start": true
     }'
 
 ```
+
+`network_mode` 为可选字段，取 Docker 标准值（如 `"host"`、`"bridge"`、`"none"`）或自定义网络名。设为 `"host"` 时容器使用 `--net=host`，此时不能同时指定 `ports`（否则返回 400）。不传该字段时由 Docker 默认处理（bridge）。
 
 ## Registry setting
   1. POST /docker/setting/registry - 添加/更新镜像源

@@ -763,6 +763,7 @@ pub struct VolumeMount {
 /// - `env`: Optional environment variables (e.g., {"KEY": "value"})
 /// - `ports`: Optional port mappings (host_port -> container_port)
 /// - `volumes`: Optional volume mounts
+/// - `network_mode`: Optional Docker network mode, e.g. "host", "bridge", "none"
 /// - `restart_policy`: Optional restart policy ("no", "always", "unless-stopped", "on-failure")
 /// - `auto_start`: Whether to start the container immediately (default: true)
 #[derive(Serialize, Deserialize, Debug)]
@@ -784,6 +785,9 @@ pub struct CreateContainerRequest {
     /// Volume mounts (optional)
     #[serde(default)]
     pub volumes: Option<Vec<VolumeMount>>,
+    /// Docker network mode (optional, e.g. "host", "bridge", "none")
+    #[serde(default)]
+    pub network_mode: Option<String>,
     /// Restart policy: "no", "always", "unless-stopped", "on-failure" (default: "no")
     #[serde(default = "default_restart_policy")]
     pub restart_policy: String,
@@ -817,6 +821,14 @@ fn validate_restart_policy(policy: &str) -> Result<(), String> {
     }
 }
 
+/// Normalize the optional network mode: trim whitespace and treat empty as None.
+fn normalized_network_mode(mode: &Option<String>) -> Option<String> {
+    mode.as_ref().and_then(|m| {
+        let trimmed = m.trim();
+        if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+    })
+}
+
 /// Create Docker Container (Admin Only)
 ///
 /// # Endpoint
@@ -831,10 +843,16 @@ fn validate_restart_policy(policy: &str) -> Result<(), String> {
 ///     "env": {"NGINX_HOST": "example.com"},
 ///     "ports": [{"host_port": "8080", "container_port": "80/tcp"}],
 ///     "volumes": [{"host_path": "/data/nginx", "container_path": "/usr/share/nginx/html", "read_only": false}],
+///     "network_mode": "host",
 ///     "restart_policy": "always",
 ///     "auto_start": true
 /// }
 /// ```
+///
+/// # Network mode
+/// `network_mode` accepts standard Docker values such as "bridge", "host", "none",
+/// "container:<name|id>", or a custom network name. When "host" is used, port
+/// mappings (`ports`) are ignored by Docker and should be omitted.
 ///
 /// # Response
 /// ```json
@@ -876,6 +894,20 @@ pub async fn create_container(
             container_id: None,
             warnings: None,
         });
+    }
+
+    // Reject port mappings when network_mode is "host" (Docker ignores -p in host mode)
+    let network_mode = normalized_network_mode(&req_body.network_mode);
+    if network_mode.as_deref() == Some("host") {
+        let has_ports = req_body.ports.as_ref().map_or(false, |p| !p.is_empty());
+        if has_ports {
+            return HttpResponse::BadRequest().json(CreateContainerResponse {
+                success: false,
+                message: "Port mappings cannot be used with network_mode 'host'".to_string(),
+                container_id: None,
+                warnings: None,
+            });
+        }
     }
 
     // 3. Validate volume host paths against forbidden directories
@@ -942,27 +974,32 @@ pub async fn create_container(
             .collect()
     });
 
-    // Build port bindings and exposed ports
+    // Build port bindings and exposed ports.
+    // Docker ignores -p when the container uses host networking, so skip port
+    // configuration in that case.
     let mut port_bindings: HashMap<String, Option<Vec<PortBinding>>> = HashMap::new();
     let mut exposed_ports: Option<Vec<String>> = None;
+    let is_host_network = network_mode.as_deref() == Some("host");
 
-    if let Some(ports) = &req_body.ports {
-        let mut exposed = Vec::new();
-        for port_mapping in ports {
-            let container_port = &port_mapping.container_port;
-            let host_port = &port_mapping.host_port;
+    if !is_host_network {
+        if let Some(ports) = &req_body.ports {
+            let mut exposed = Vec::new();
+            for port_mapping in ports {
+                let container_port = &port_mapping.container_port;
+                let host_port = &port_mapping.host_port;
 
-            port_bindings.insert(
-                container_port.clone(),
-                Some(vec![PortBinding {
-                    host_ip: Some("0.0.0.0".to_string()),
-                    host_port: Some(host_port.clone()),
-                }]),
-            );
-            exposed.push(container_port.clone());
-        }
-        if !exposed.is_empty() {
-            exposed_ports = Some(exposed);
+                port_bindings.insert(
+                    container_port.clone(),
+                    Some(vec![PortBinding {
+                        host_ip: Some("0.0.0.0".to_string()),
+                        host_port: Some(host_port.clone()),
+                    }]),
+                );
+                exposed.push(container_port.clone());
+            }
+            if !exposed.is_empty() {
+                exposed_ports = Some(exposed);
+            }
         }
     }
 
@@ -988,6 +1025,7 @@ pub async fn create_container(
             Some(port_bindings)
         },
         mounts,
+        network_mode,
         ..Default::default()
     };
 
