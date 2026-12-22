@@ -2262,34 +2262,86 @@ pub async fn create_dataset(
         });
     }
 
-    // 9. 执行 zfs create 命令
-    match Command::new("zfs")
-        .args(["create", &full_dataset_path])
-        .output()
-    {
-        Ok(output) => {
-            if output.status.success() {
-                HttpResponse::Ok().json(CreateDatasetResponse {
-                    success: true,
-                    message: format!("Successfully created dataset '{}'", full_dataset_path),
-                    error: None,
-                })
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                HttpResponse::InternalServerError().json(CreateDatasetResponse {
-                    success: false,
-                    message: format!("Failed to create dataset '{}'", full_dataset_path),
-                    error: Some(stderr.to_string()),
-                })
-            }
-        }
+    // 9. 通过 zuti-helper 创建 dataset
+    let mut stream = match UnixStream::connect(ZUTI_HELPER_SOCK) {
+        Ok(s) => s,
         Err(e) => {
-            HttpResponse::InternalServerError().json(CreateDatasetResponse {
+            return HttpResponse::InternalServerError().json(CreateDatasetResponse {
                 success: false,
-                message: format!("Failed to execute zfs create for '{}'", full_dataset_path),
-                error: Some(e.to_string()),
-            })
+                message: "Failed to connect to zuti-helper".to_string(),
+                error: Some(format!("Unix socket error: {}", e)),
+            });
         }
+    };
+
+    let request_json = match serde_json::to_string(&serde_json::json!({
+        "action": "create_dataset_and_directory",
+        "directory": &full_dataset_path,
+        "owner": "",
+        "arg": "",
+    })) {
+        Ok(j) => j,
+        Err(e) => {
+            return HttpResponse::InternalServerError().json(CreateDatasetResponse {
+                success: false,
+                message: "Failed to serialize request".to_string(),
+                error: Some(e.to_string()),
+            });
+        }
+    };
+
+    if let Err(e) = writeln!(stream, "{}", request_json) {
+        return HttpResponse::InternalServerError().json(CreateDatasetResponse {
+            success: false,
+            message: "Failed to send request to zuti-helper".to_string(),
+            error: Some(e.to_string()),
+        });
+    }
+
+    let reader = BufReader::new(&stream);
+    let response_line = match reader.lines().next() {
+        Some(Ok(line)) => line,
+        Some(Err(e)) => {
+            return HttpResponse::InternalServerError().json(CreateDatasetResponse {
+                success: false,
+                message: "Failed to read response from zuti-helper".to_string(),
+                error: Some(e.to_string()),
+            });
+        }
+        None => {
+            return HttpResponse::InternalServerError().json(CreateDatasetResponse {
+                success: false,
+                message: "No response from zuti-helper".to_string(),
+                error: None,
+            });
+        }
+    };
+
+    let helper_resp: serde_json::Value = match serde_json::from_str(&response_line) {
+        Ok(v) => v,
+        Err(e) => {
+            return HttpResponse::InternalServerError().json(CreateDatasetResponse {
+                success: false,
+                message: "Invalid response from zuti-helper".to_string(),
+                error: Some(e.to_string()),
+            });
+        }
+    };
+
+    let success = helper_resp.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+    if success {
+        HttpResponse::Ok().json(CreateDatasetResponse {
+            success: true,
+            message: format!("Successfully created dataset '{}'", full_dataset_path),
+            error: None,
+        })
+    } else {
+        let error = helper_resp.get("error").and_then(|v| v.as_str()).unwrap_or("Unknown error from zuti-helper");
+        HttpResponse::InternalServerError().json(CreateDatasetResponse {
+            success: false,
+            message: format!("Failed to create dataset '{}'", full_dataset_path),
+            error: Some(error.to_string()),
+        })
     }
 }
 
