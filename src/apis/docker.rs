@@ -910,16 +910,13 @@ pub async fn create_container(
         }
     }
 
-    // 3. Validate volume host paths against forbidden directories
+    // 3. Validate volume host paths: forbidden directory, existence and readability
     if let Some(volumes) = &req_body.volumes {
         for vol in volumes {
-            if let Some(forbidden) = is_forbidden_path(&vol.host_path) {
+            if let Err(e) = validate_volume_host_path(&vol.host_path) {
                 return HttpResponse::BadRequest().json(CreateContainerResponse {
                     success: false,
-                    message: format!(
-                        "Host path '{}' in volume is not allowed: it conflicts with forbidden directory '{}'",
-                        vol.host_path, forbidden
-                    ),
+                    message: e,
                     container_id: None,
                     warnings: None,
                 });
@@ -1870,12 +1867,11 @@ fn read_volume_config() -> Result<VolumeConfig, String> {
 
 /// Check if host_path is in forbidden directory list
 fn is_forbidden_path(host_path: &str) -> Option<&'static str> {
-    let normalized_path = if host_path.ends_with('/') {
-        &host_path[..host_path.len()-1]
-    } else {
-        host_path
-    };
-    
+    let normalized_path = host_path.trim_end_matches('/');
+    if normalized_path.is_empty() || normalized_path == "/" {
+        return Some("/");
+    }
+
     for &forbidden in FORBID_DIRECTORY {
         // Check if path is exactly the forbidden directory or is a subdirectory
         if normalized_path == forbidden || normalized_path.starts_with(&format!("{}/", forbidden)) {
@@ -1883,6 +1879,50 @@ fn is_forbidden_path(host_path: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Validate a volume host path: must not be inside FORBID_DIRECTORY, must exist,
+/// and must be readable by the current process.
+fn validate_volume_host_path(host_path: &str) -> Result<(), String> {
+    let trimmed = host_path.trim();
+    if trimmed.is_empty() {
+        return Err("Volume host path is required".to_string());
+    }
+
+    // Check the raw path first so forbidden paths are rejected even if they
+    // do not exist or cannot be canonicalized.
+    if let Some(forbidden) = is_forbidden_path(trimmed) {
+        return Err(format!(
+            "Host path '{}' in volume is not allowed: it conflicts with forbidden directory '{}'",
+            host_path, forbidden
+        ));
+    }
+
+    // Canonicalize to resolve ".", ".." and symlinks before checking again,
+    // so forbidden directories cannot be bypassed indirectly.
+    let canonical = fs::canonicalize(trimmed).map_err(|e| {
+        format!(
+            "Volume host path '{}' does not exist or cannot be accessed: {}",
+            host_path, e
+        )
+    })?;
+
+    if let Some(forbidden) = is_forbidden_path(&canonical.to_string_lossy()) {
+        return Err(format!(
+            "Host path '{}' in volume is not allowed: it conflicts with forbidden directory '{}'",
+            host_path, forbidden
+        ));
+    }
+
+    // Verify the path is actually readable (takes real permissions / ACLs into account)
+    if let Err(e) = fs::File::open(&canonical) {
+        return Err(format!(
+            "Volume host path '{}' is not readable: {}",
+            host_path, e
+        ));
+    }
+
+    Ok(())
 }
 
 /// Write volume configuration to ZUTI_SETTING_FILE
