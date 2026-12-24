@@ -1074,7 +1074,7 @@ pub async fn create_container(
     match docker.create_container(Some(options), config).await {
         Ok(ContainerCreateResponse { id, warnings }) => {
             let short_id = format_short_id(&id);
-            let note_id = format!("{}-{}", short_id, image_name.replace('/', "_"));
+            let note_id = format!("{}-{}-{}", now_secs(), short_id, image_name.replace('/', "_"));
             
             // Save req_body to config file
             let config_dir = Path::new(PODMAN_CONTAINER_CONFIG_PATH);
@@ -2661,7 +2661,9 @@ pub async fn list_container_notes(
         }
     }
 
-    notes.sort();
+    // Filenames start with a Unix timestamp in seconds, so reverse lexicographical
+    // order puts the most recently created notes first.
+    notes.sort_by(|a, b| b.cmp(a));
 
     HttpResponse::Ok().json(ListContainerNotesResponse {
         success: true,
